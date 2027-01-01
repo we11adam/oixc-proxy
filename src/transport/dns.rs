@@ -129,6 +129,44 @@ impl DirectDns {
         }
     }
 
+    pub(super) async fn retry(
+        &self,
+        host: &str,
+        network: &NetworkSnapshot,
+        failed: &[IpAddr],
+    ) -> Result<Vec<IpAddr>> {
+        let key = (
+            host.trim_end_matches('.').to_ascii_lowercase(),
+            network.egress_key(),
+        );
+        let pending = self
+            .state
+            .lock()
+            .await
+            .pending
+            .get(&key)
+            .map(|tx| tx.subscribe());
+        if let Some(mut rx) = pending {
+            while rx.changed().await.is_ok() {}
+        }
+        let mut state = self.state.lock().await;
+        if state
+            .cache
+            .get(&key)
+            .is_some_and(|(_, ips)| ips.iter().all(|ip| failed.contains(ip)))
+        {
+            state.cache.remove(&key);
+        }
+        drop(state);
+        let resolver = self.clone();
+        let name = host.to_owned();
+        let snapshot = network.clone();
+        self.lookup_using(host, network, async move {
+            resolver.resolve(&name, &snapshot).await
+        })
+        .await
+    }
+
     async fn resolve(&self, host: &str, network: &NetworkSnapshot) -> Result<Vec<IpAddr>> {
         if let Ok(Ok(addresses)) = timeout(Duration::from_secs(1), lookup_host((host, 0))).await {
             let ips = usable(addresses.map(|a| a.ip()).collect());
@@ -140,18 +178,49 @@ impl DirectDns {
     }
 
     async fn recover(&self, host: &str, network: &NetworkSnapshot) -> Result<Vec<IpAddr>> {
-        for &server in self.servers.iter() {
-            let lookup = async {
-                let (ips, _) = super::private_dns::merge_families(
-                    query(server, host, RecordType::A, network),
-                    query(server, host, RecordType::AAAA, network),
-                )
-                .await;
-                usable(ips)
-            };
-            if let Ok(ips) = timeout(Duration::from_secs(3), lookup).await
-                && !ips.is_empty()
-            {
+        use futures_util::{StreamExt, stream::FuturesUnordered};
+        let key = (
+            host.trim_end_matches('.').to_ascii_lowercase(),
+            network.egress_key(),
+        );
+        let early = self.state.lock().await.pending.get(&key).cloned();
+        let mut attempts = FuturesUnordered::new();
+        for (index, &server) in self.servers.iter().enumerate() {
+            let early = early.as_ref();
+            attempts.push(async move {
+                if index > 0 {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                let lookup = async {
+                    let (ips, _) = super::private_dns::merge_with_early_answer(
+                        query(server, host, RecordType::A, network),
+                        query(server, host, RecordType::AAAA, network),
+                        |ips| {
+                            let ips = usable(ips.to_vec());
+                            if let Some(tx) = early
+                                && !ips.is_empty()
+                            {
+                                tx.send_if_modified(|answer| {
+                                    if answer.is_some() {
+                                        return false;
+                                    }
+                                    *answer = Some(Ok(ips));
+                                    true
+                                });
+                            }
+                            true
+                        },
+                    )
+                    .await;
+                    usable(ips)
+                };
+                timeout(Duration::from_secs(7), lookup)
+                    .await
+                    .unwrap_or_default()
+            });
+        }
+        while let Some(ips) = attempts.next().await {
+            if !ips.is_empty() {
                 return Ok(ips);
             }
         }

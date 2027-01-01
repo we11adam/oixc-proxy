@@ -174,7 +174,14 @@ impl TransportContext {
                 .collect(),
             preferred,
         );
-        let (raw, connected_addr) = connect_happy_eyeballs(addresses, network.clone()).await?;
+        let (raw, connected_addr) = connect_resolved(
+            &self.resolver,
+            &network,
+            &proxy.server,
+            proxy.port,
+            addresses,
+        )
+        .await?;
         if let Ok(mut guard) = last_success.lock() {
             *guard = Some((network.generation(), connected_addr));
         }
@@ -497,7 +504,8 @@ impl EchDialer {
             );
         }
         timings.start(DialStage::Tcp);
-        let connected = connect_happy_eyeballs(addresses, network.clone()).await;
+        let connected =
+            connect_resolved(&self.resolver, &network, &self.server, self.port, addresses).await;
         timings.finish();
         if let Err(error) = &connected {
             crate::perftrace::event(
@@ -696,6 +704,54 @@ async fn connect_from(address: SocketAddr, network: NetworkSnapshot) -> io::Resu
     };
     network.bind_tcp(&socket, address)?;
     socket.connect(address).await
+}
+
+async fn connect_resolved(
+    resolver: &PrivateDnsResolver,
+    network: &NetworkSnapshot,
+    host: &str,
+    port: u16,
+    addresses: Vec<SocketAddr>,
+) -> io::Result<(TcpStream, SocketAddr)> {
+    if host.parse::<IpAddr>().is_ok() {
+        return connect_happy_eyeballs(addresses, network.clone()).await;
+    }
+    let failed: Vec<_> = addresses.iter().map(SocketAddr::ip).collect();
+    let initial = connect_happy_eyeballs(addresses, network.clone());
+    tokio::pin!(initial);
+    // A black-holed first family must not consume the entire dial deadline.
+    let first_error = tokio::select! {
+        result=&mut initial=>match result {Ok(stream)=>return Ok(stream),Err(error)=>Some(error)},
+        _=tokio::time::sleep(Duration::from_secs(1))=>None,
+    };
+    let retry = async {
+        let fresh = match resolver.retry(host, network, &failed).await {
+            Ok(Some(ips)) => ips,
+            Ok(None) => super::dns::DirectDns::shared()
+                .retry(host, network, &failed)
+                .await
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        let candidates: Vec<_> = fresh
+            .into_iter()
+            .filter(|ip| !failed.contains(ip))
+            .map(|ip| SocketAddr::new(ip, port))
+            .filter(|addr| network.supports(*addr))
+            .collect();
+        if candidates.is_empty() {
+            return Err(io::Error::from(io::ErrorKind::AddrNotAvailable));
+        }
+        connect_happy_eyeballs(interleave_addresses(candidates, None), network.clone()).await
+    };
+    if let Some(error) = first_error {
+        return retry.await.map_err(|_| error);
+    }
+    tokio::pin!(retry);
+    tokio::select! {
+        result=&mut initial=>match result {Ok(stream)=>Ok(stream),Err(error)=>retry.await.map_err(|_|error)},
+        result=&mut retry=>match result {Ok(stream)=>Ok(stream),Err(_)=>initial.await},
+    }
 }
 
 async fn resolve_addresses(

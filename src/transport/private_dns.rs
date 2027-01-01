@@ -88,7 +88,7 @@ impl PrivateDnsResolver {
             tokio::spawn(async move {
                 let result = timeout(
                     Duration::from_secs(9),
-                    resolver.lookup_fresh(host, &network),
+                    resolver.lookup_fresh(host, &network, &tx),
                 )
                 .await
                 .ok()
@@ -112,7 +112,38 @@ impl PrivateDnsResolver {
         }
     }
 
-    async fn lookup_fresh(&self, host: String, network: &NetworkSnapshot) -> Result<Vec<IpAddr>> {
+    pub(super) async fn retry(
+        &self,
+        host: &str,
+        network: &NetworkSnapshot,
+        failed: &[IpAddr],
+    ) -> Result<Option<Vec<IpAddr>>> {
+        let host = normalize_dns_name(host);
+        if !matches_dns_suffix(&host, &self.suffix) {
+            return Ok(None);
+        }
+        let key = (host.clone(), network.generation());
+        let pending = self.pending.lock().await.get(&key).map(|tx| tx.subscribe());
+        if let Some(mut rx) = pending {
+            while rx.changed().await.is_ok() {}
+        }
+        let mut cache = self.cache.lock().await;
+        if let Some(entry) = cache.get(&host)
+            && entry.network_generation == network.generation()
+            && entry.addresses.iter().all(|ip| failed.contains(ip))
+        {
+            cache.remove(&host);
+        }
+        drop(cache);
+        self.lookup(&host, network).await
+    }
+
+    async fn lookup_fresh(
+        &self,
+        host: String,
+        network: &NetworkSnapshot,
+        tx: &watch::Sender<SharedAnswer>,
+    ) -> Result<Vec<IpAddr>> {
         if let Some(addresses) = self.cached(&host, network.generation()).await {
             return Ok(addresses);
         }
@@ -122,7 +153,15 @@ impl PrivateDnsResolver {
             .map_err(|_| anyhow::anyhow!("system clock is before Unix epoch"))?
             .as_secs() as i64;
         let query_name = signed_dns_name(&host, unix_seconds, self.seed.as_ref())?;
-        let (mut addresses, complete) = self.query_dual_stack(&query_name, network).await;
+        let (mut addresses, complete) = merge_with_early_answer(
+            self.query(&query_name, RecordType::A, network),
+            self.query(&query_name, RecordType::AAAA, network),
+            |ips| {
+                tx.send_replace(Some(Ok(ips.to_vec())));
+                true
+            },
+        )
+        .await;
         let mut seen = HashSet::with_capacity(addresses.len());
         addresses.retain(|address| seen.insert(*address));
         if addresses.is_empty() {
@@ -175,14 +214,6 @@ impl PrivateDnsResolver {
             return Ok(result);
         }
         bail!("resolve ECH-TLS node")
-    }
-
-    async fn query_dual_stack(&self, name: &str, network: &NetworkSnapshot) -> (Vec<IpAddr>, bool) {
-        merge_families(
-            self.query(name, RecordType::A, network),
-            self.query(name, RecordType::AAAA, network),
-        )
-        .await
     }
 
     async fn query_once(
@@ -250,22 +281,40 @@ impl PrivateDnsResolver {
 /// period once the other has produced addresses. The result is complete only
 /// when both lookups succeeded, so a failed family is retried soon instead of
 /// being cached for the full TTL.
-pub(super) async fn merge_families<F>(ipv4: F, ipv6: F) -> (Vec<IpAddr>, bool)
+#[cfg(test)]
+async fn merge_families<F>(ipv4: F, ipv6: F) -> (Vec<IpAddr>, bool)
+where
+    F: Future<Output = Result<Vec<IpAddr>>>,
+{
+    merge_with_early_answer(ipv4, ipv6, |_| false).await
+}
+
+pub(super) async fn merge_with_early_answer<F>(
+    ipv4: F,
+    ipv6: F,
+    early: impl FnOnce(&[IpAddr]) -> bool,
+) -> (Vec<IpAddr>, bool)
 where
     F: Future<Output = Result<Vec<IpAddr>>>,
 {
     tokio::pin!(ipv4, ipv6);
-    let (first, second) = tokio::select! {
+    let (first, mut second) = tokio::select! {
         result = &mut ipv4 => (result, ipv6),
         result = &mut ipv6 => (result, ipv4),
     };
     match first {
-        Ok(mut addresses) if !addresses.is_empty() => match timeout(FAMILY_GRACE, second).await {
-            Ok(Ok(other)) => {
+        Ok(mut addresses) if !addresses.is_empty() => match tokio::select! {
+            result = second.as_mut() => result,
+            _ = tokio::time::sleep(FAMILY_GRACE) => {
+                if !early(&addresses) {return (addresses,false);}
+                second.await
+            }
+        } {
+            Ok(other) => {
                 addresses.extend(other);
                 (addresses, true)
             }
-            Ok(Err(_)) | Err(_) => (addresses, false),
+            Err(_) => (addresses, false),
         },
         first => match second.await {
             Ok(addresses) => (addresses, first.is_ok()),
@@ -390,6 +439,23 @@ mod tests {
             Some(address) => Ok(vec![address.parse().unwrap()]),
             None => bail!("lookup failed"),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn private_lookup_publishes_early_and_keeps_late_family() {
+        let start = tokio::time::Instant::now();
+        let (ips, complete) = merge_with_early_answer(
+            family(10, Some("192.0.2.1")),
+            family(500, Some("2001:db8::1")),
+            |partial| {
+                assert_eq!(partial.len(), 1);
+                assert!(start.elapsed() < Duration::from_millis(100));
+                true
+            },
+        )
+        .await;
+        assert!(complete);
+        assert_eq!(ips.len(), 2);
     }
 
     #[tokio::test(start_paused = true)]
