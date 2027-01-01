@@ -18,6 +18,7 @@ const MAX_PROXY_CONFIG_BYTES: usize = 64 << 10;
 #[derive(Clone, Debug)]
 pub struct RuntimeConfig {
     pub access_token: String,
+    pub lan_auth: Option<[u8; 32]>,
     pub app_secret: String,
     pub api_base_url: Url,
     pub api_fallback_urls: Vec<Url>,
@@ -218,6 +219,22 @@ pub(crate) fn proxy_config_from_bytes(content: &[u8]) -> Result<ProxyConfig> {
             ..FileConfig::default()
         },
     )?;
+    runtime.lan_auth = match (
+        values.get("lan-auth-username"),
+        values.get("lan-auth-password"),
+    ) {
+        (None, None) => None,
+        (Some(user), Some(password))
+            if !user.is_empty()
+                && !password.is_empty()
+                && !user.contains(':')
+                && !user.chars().chain(password.chars()).any(char::is_control) =>
+        {
+            use sha2::Digest;
+            Some(sha2::Sha256::digest(format!("{user}:{password}")).into())
+        }
+        _ => bail!("lan-auth-username and lan-auth-password must be valid and set together"),
+    };
     runtime.listen_address = listen.ip();
     runtime.serve_port = listen.port();
     runtime.allow_remote_access = !listen.ip().is_loopback();
@@ -368,6 +385,7 @@ fn runtime_from_raw(config_dir: &Path, raw: FileConfig) -> Result<RuntimeConfig>
         tcp_idle_timeout,
         udp_idle_timeout,
         allow_remote_access: raw.allow_remote_access,
+        lan_auth: None,
         allow_remote_raw_provider: raw.allow_remote_raw_provider,
         socks_username,
         socks_password,
@@ -411,6 +429,8 @@ fn parse_proxy_config(content: &[u8]) -> Result<HashMap<String, String>> {
         "listen",
         "socks5-listen",
         "nodelist-listen",
+        "lan-auth-username",
+        "lan-auth-password",
         "allow-remote-raw-provider",
         "outbound-ip",
         "udp-port-range",

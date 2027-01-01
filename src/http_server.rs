@@ -39,6 +39,44 @@ async fn serve_connection(connection: TcpStream, manager: Arc<GatewayManager>) -
     serve_http(connection, manager, peer).await
 }
 
+fn basic_digest(request: &[u8]) -> Option<[u8; 32]> {
+    use base64::Engine;
+    use sha2::Digest;
+    let mut headers = request
+        .split(|b| *b == b'\n')
+        .skip(1)
+        .take_while(|line| *line != b"\r")
+        .filter_map(|line| std::str::from_utf8(line).ok()?.split_once(':'))
+        .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+    let (_, value) = headers.next()?;
+    let (scheme, payload) = value.trim().split_once(' ')?;
+    if headers.next().is_some() || !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(payload.trim())
+        .ok()?;
+    Some(sha2::Sha256::digest(decoded).into())
+}
+
+async fn unauthorized(connection: &mut (impl AsyncWrite + Unpin), head: bool) -> Result<()> {
+    write_response(
+        connection,
+        401,
+        "Unauthorized",
+        &[
+            (
+                "WWW-Authenticate",
+                r#"Basic realm="oixc-proxy", charset="UTF-8""#,
+            ),
+            ("Cache-Control", "no-store"),
+        ],
+        b"authentication required\n",
+        head,
+    )
+    .await
+}
+
 async fn serve_http(
     mut connection: impl AsyncRead + AsyncWrite + Unpin,
     manager: Arc<GatewayManager>,
@@ -68,6 +106,10 @@ async fn serve_http(
         .await;
     }
 
+    let auth = basic_digest(&request);
+    if path != HEALTH_PATH && !manager.authorized(peer, auth.as_ref()).await {
+        return unauthorized(&mut connection, method == "HEAD").await;
+    }
     match path {
         STATUS_PATH => {
             if method != "GET" && method != "HEAD" {
@@ -82,6 +124,9 @@ async fn serve_http(
                 .await;
             }
             let body = serde_json::to_vec(&manager.status().await)?;
+            if !manager.authorized(peer, auth.as_ref()).await {
+                return unauthorized(&mut connection, method == "HEAD").await;
+            }
             write_response(
                 &mut connection,
                 200,
@@ -186,6 +231,9 @@ async fn serve_http(
                     } else {
                         None
                     };
+                    if !manager.authorized(peer, auth.as_ref()).await {
+                        return unauthorized(&mut connection, method == "HEAD").await;
+                    }
                     let mut headers = vec![
                         ("Content-Type", content_type),
                         ("Cache-Control", "no-store"),
@@ -303,6 +351,43 @@ async fn write_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn lan_auth_precedes_refresh_and_keeps_loopback_access() {
+        let mut gateway = GatewayManager::raw_provider_for_test(true);
+        let cfg = crate::config::proxy_config_from_bytes(
+            b"token=test\nlan-auth-username=user\nlan-auth-password=pass\n",
+        )
+        .unwrap();
+        gateway.set_test_auth(cfg.runtime.lan_auth);
+        let manager = Arc::new(gateway);
+        for path in [
+            STATUS_PATH,
+            PROVIDER_PATH,
+            CLASH_PROVIDER_PATH,
+            "/surge-proxies.conf?raw=1&refresh=1",
+        ] {
+            let response = request_from_peer(manager.clone(), "GET", path, "192.0.2.1").await;
+            assert!(response.starts_with("HTTP/1.1 401"));
+            assert!(response.contains("WWW-Authenticate: Basic"));
+        }
+        assert!(
+            request_for_test(manager.clone(), "GET", STATUS_PATH)
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        let digest = basic_digest(b"GET / HTTP/1.1\r\nauthorization: Basic dXNlcjpwYXNz\r\n\r\n");
+        assert!(
+            manager
+                .authorized("192.0.2.1".parse().unwrap(), digest.as_ref())
+                .await
+        );
+        assert!(basic_digest(b"GET / HTTP/1.1\r\nAuthorization: Basic dXNlcjpwYXNz\r\nAuthorization: Basic dXNlcjpwYXNz\r\n\r\n").is_none());
+        assert!(
+            crate::config::proxy_config_from_bytes(b"token=test\nlan-auth-username=user\n")
+                .is_err()
+        );
+    }
 
     async fn request_for_test(manager: Arc<GatewayManager>, method: &str, path: &str) -> String {
         request_from_peer(manager, method, path, "127.0.0.1").await

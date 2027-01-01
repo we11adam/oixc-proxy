@@ -52,6 +52,7 @@ pub struct Router {
     published_count: usize,
     raw_filtered: RawNodes,
     raw_all: RawNodes,
+    lan_auth: Option<[u8; 32]>,
     allow_remote_raw_provider: bool,
     revoked: bool,
 }
@@ -182,6 +183,7 @@ impl Router {
             published_count: published.len(),
             raw_filtered: RawNodes::new(published),
             raw_all: RawNodes::new(proxies),
+            lan_auth: runtime.lan_auth,
             allow_remote_raw_provider: runtime.allow_remote_raw_provider,
             revoked: false,
         })
@@ -240,6 +242,13 @@ impl GatewayManager {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_test_auth(&mut self, auth: Option<[u8; 32]>) {
+        Arc::get_mut(self.router.get_mut().as_mut().unwrap())
+            .unwrap()
+            .lan_auth = auth;
+    }
+
+    #[cfg(test)]
     pub(crate) fn provider_for_test() -> Self {
         Self::raw_provider_for_test(false)
     }
@@ -275,6 +284,7 @@ impl GatewayManager {
             published_count: 0,
             raw_filtered: RawNodes::new(&proxies[..published]),
             raw_all: RawNodes::new(proxies),
+            lan_auth: None,
             allow_remote_raw_provider: allow_remote,
             revoked: false,
         })
@@ -319,6 +329,19 @@ impl GatewayManager {
             bail!("provider refresh failed");
         }
         Ok(())
+    }
+
+    pub(crate) async fn authorized(&self, peer: IpAddr, supplied: Option<&[u8; 32]>) -> bool {
+        use subtle::ConstantTimeEq;
+        if raw_peer_allowed(peer, false) {
+            return true;
+        }
+        let router = self.router.read().await;
+        router.as_ref().is_some_and(|router| {
+            router.lan_auth.as_ref().is_none_or(|expected| {
+                supplied.is_some_and(|digest| bool::from(expected.ct_eq(digest)))
+            })
+        })
     }
 
     pub(crate) async fn raw_provider_allowed(&self, peer: IpAddr) -> Result<bool> {
@@ -500,6 +523,7 @@ impl GatewayManager {
             published_count: 0,
             raw_filtered: RawNodes::new(&[]),
             raw_all: RawNodes::new(&[]),
+            lan_auth: previous.lan_auth,
             allow_remote_raw_provider: previous.allow_remote_raw_provider,
             revoked: true,
         })
