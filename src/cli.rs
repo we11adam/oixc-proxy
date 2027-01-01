@@ -587,6 +587,7 @@ impl CatalogService {
         self.service = next;
         if account_changed || api_changed {
             self.backoff = Default::default();
+            self.manager.set_retry(None);
         }
         crate::perftrace::configure(self.service.runtime.perf_trace_sample_every);
         Ok(())
@@ -627,6 +628,7 @@ impl CatalogService {
             }
         }
         self.backoff.record(result.as_ref().err());
+        self.manager.set_retry(self.backoff.remaining());
         self.manager.refresh_finished(result.as_ref().err());
         self.events.record(
             crate::diagnostics::EventKind::CatalogRefresh,
@@ -851,6 +853,7 @@ async fn run_serve(
             generation = wait_network_change(&catalog.network, network_generation) => {
                 network_generation = generation;
                 catalog.backoff.network_changed();
+                manager.set_retry(catalog.backoff.remaining());
                 manager.prune_idle(network_generation).await;
                 LoopEvent::Refresh
             },

@@ -12,6 +12,7 @@ pub(crate) struct RefreshBackoff {
     failures: u32,
     next: Option<Instant>,
     server_until: Option<Instant>,
+    suspended_at_failure: Duration,
 }
 
 impl RefreshBackoff {
@@ -58,6 +59,7 @@ impl RefreshBackoff {
             .filter_map(|e| e.downcast_ref::<crate::diagnostics::ApiFailure>())
             .filter_map(|e| e.retry_after_seconds)
             .max();
+        self.suspended_at_failure = crate::network::suspended();
         self.server_until = server.map(|seconds| {
             now.checked_add(Duration::from_secs(seconds))
                 .unwrap_or(now + Duration::from_secs(365 * 86400))
@@ -66,8 +68,21 @@ impl RefreshBackoff {
     }
 
     pub(crate) fn network_changed(&mut self) {
+        self.resume(crate::network::suspended());
+    }
+
+    fn resume(&mut self, total: Duration) {
         self.failures = 0;
-        self.next = self.server_until.filter(|until| *until > Instant::now());
+        let slept = Duration::from_secs(total.saturating_sub(self.suspended_at_failure).as_secs());
+        self.next = self
+            .server_until
+            .and_then(|until| until.checked_sub(slept))
+            .filter(|until| *until > Instant::now());
+    }
+
+    pub(crate) fn remaining(&self) -> Option<Duration> {
+        self.next
+            .and_then(|until| until.checked_duration_since(Instant::now()))
     }
 }
 
@@ -135,6 +150,19 @@ mod tests {
         assert!(policy.next.is_none());
         policy.record(Some(&temporary));
         policy.network_changed();
+        assert!(policy.check().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resume_credits_sleep_once() {
+        let mut policy = RefreshBackoff {
+            server_until: Some(Instant::now() + Duration::from_secs(120)),
+            ..Default::default()
+        };
+        policy.resume(Duration::from_secs(90));
+        policy.resume(Duration::from_secs(90));
+        assert_eq!(policy.remaining(), Some(Duration::from_secs(30)));
+        policy.resume(Duration::from_secs(121));
         assert!(policy.check().is_ok());
     }
 

@@ -293,6 +293,10 @@ impl TransportContext {
             .into_iter()
             .map(|(key, value)| (key.to_owned(), value))
             .collect::<std::collections::BTreeMap<_, _>>();
+        let mut fields = serde_json::json!(fields);
+        fields["last_wake_at"] = serde_json::json!(self.network.last_wake());
+        fields["has_egress"] =
+            serde_json::json!(network.preferred_source().ok().flatten().is_some());
         serde_json::json!({"network": fields, "tls_roots": self.roots.status(), "ech_dials": self.diagnostics.snapshot()})
     }
 

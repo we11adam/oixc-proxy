@@ -139,6 +139,10 @@ impl DialDiagnostics {
 
 #[derive(Default, Clone, Serialize)]
 pub struct CatalogStatus {
+    pub checking: bool,
+    pub retry_after_seconds: Option<u64>,
+    #[serde(skip)]
+    pub retry_at: Option<tokio::time::Instant>,
     pub started_from_cache: bool,
     pub last_attempt_at: Option<u64>,
     pub last_success_at: Option<u64>,
@@ -333,6 +337,9 @@ pub fn bundle_status(status: &serde_json::Value) -> serde_json::Value {
         &status["catalog"],
         &[
             "started_from_cache",
+            "checking",
+            "retry_after_seconds",
+            "refresh_state",
             "last_attempt_at",
             "last_success_at",
             "last_error",
@@ -349,7 +356,7 @@ pub fn bundle_status(status: &serde_json::Value) -> serde_json::Value {
         "last_failure_at",
     ];
     safe["transport"] = serde_json::json!({
-        "network":select_fields(&status["transport"]["network"], &["generation", "mode"]),
+        "network":select_fields(&status["transport"]["network"], &["generation", "mode","last_wake_at","has_egress"]),
         "tls_roots":select_fields(&status["transport"]["tls_roots"], &["count", "generation", "last_load_complete", "auto_reload_pending"]),
         "ech_dials":select_fields(&status["transport"]["ech_dials"], DIAL_KEYS),
     });

@@ -359,10 +359,19 @@ impl GatewayManager {
     }
 
     pub fn refresh_started(&self) {
+        let mut status = self
+            .catalog_status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        status.checking = true;
+        status.last_attempt_at = Some(crate::diagnostics::unix_now());
+    }
+
+    pub fn set_retry(&self, remaining: Option<std::time::Duration>) {
         self.catalog_status
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .last_attempt_at = Some(crate::diagnostics::unix_now());
+            .retry_at = remaining.and_then(|delay| tokio::time::Instant::now().checked_add(delay));
     }
 
     pub fn refresh_finished(&self, error: Option<&anyhow::Error>) {
@@ -370,6 +379,7 @@ impl GatewayManager {
             .catalog_status
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        status.checking = false;
         status.last_error = error.map(crate::diagnostics::classify);
         if error.is_some() {
             status.refresh_failures += 1;
@@ -399,6 +409,21 @@ impl GatewayManager {
             Some(transport) => transport.status().await,
             None => serde_json::Value::Null,
         };
+        catalog.retry_after_seconds = catalog
+            .retry_at
+            .and_then(|deadline| deadline.checked_duration_since(tokio::time::Instant::now()))
+            .map(|d| d.as_secs() + 1);
+        let phase = if catalog.checking {
+            "checking"
+        } else if transport["network"]["has_egress"] == false {
+            "no_egress"
+        } else if catalog.retry_after_seconds.is_some() {
+            "cooldown"
+        } else {
+            "idle"
+        };
+        let mut catalog = serde_json::json!(catalog);
+        catalog["refresh_state"] = serde_json::json!(phase);
         serde_json::json!({"version": crate::VERSION, "ready": ready, "total_nodes": total, "published_nodes": published, "catalog": catalog, "transport": transport, "nodes":nodes, "raw_skipped_nodes": raw_skipped})
     }
 

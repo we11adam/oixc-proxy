@@ -15,6 +15,30 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 /// interface addresses stay the same.
 const DEFAULT_ROUTE_RECHECK: Duration = Duration::from_secs(30);
 
+/// Difference between continuous time and uptime excludes wall-clock adjustments.
+pub(crate) fn suspended() -> Duration {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        #[cfg(target_os = "macos")]
+        let clocks = (libc::CLOCK_MONOTONIC_RAW, libc::CLOCK_UPTIME_RAW);
+        #[cfg(target_os = "linux")]
+        let clocks = (libc::CLOCK_BOOTTIME, libc::CLOCK_MONOTONIC);
+        let read = |clock| {
+            let mut time = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: time is writable and both clock IDs are platform constants.
+            (unsafe { libc::clock_gettime(clock, &mut time) } == 0)
+                .then(|| Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
+        };
+        if let (Some(total), Some(active)) = (read(clocks.0), read(clocks.1)) {
+            return total.saturating_sub(active);
+        }
+    }
+    Duration::ZERO
+}
+
 #[derive(Clone)]
 pub struct NetworkMonitor {
     pinned_ip: Option<IpAddr>,
@@ -23,6 +47,9 @@ pub struct NetworkMonitor {
 }
 
 struct MonitorState {
+    suspended: Duration,
+    last_wake: Option<u64>,
+    refresh_failed: bool,
     selection: EgressSelection,
     generation: u64,
     checked_at: Instant,
@@ -33,6 +60,7 @@ struct MonitorState {
 /// answer is reused until they change or the recheck interval passes.
 #[derive(Default)]
 struct DefaultRouteCache {
+    wake_generation: u64,
     addresses: Vec<InterfaceAddress>,
     interface: Option<String>,
     checked_at: Option<Instant>,
@@ -67,6 +95,7 @@ struct EgressSelection {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct EgressKey {
+    generation: u64,
     interface_index: Option<u32>,
     ipv4: Option<Ipv4Addr>,
     ipv6: Option<Ipv6Addr>,
@@ -107,6 +136,9 @@ impl NetworkMonitor {
         Self {
             pinned_ip: None,
             state: Arc::new(StdMutex::new(MonitorState {
+                suspended: suspended(),
+                last_wake: None,
+                refresh_failed: false,
                 selection: EgressSelection::empty(),
                 generation: 1,
                 checked_at: Instant::now() + Duration::from_secs(3600),
@@ -134,6 +166,9 @@ impl NetworkMonitor {
         Self {
             pinned_ip,
             state: Arc::new(StdMutex::new(MonitorState {
+                suspended: suspended(),
+                last_wake: None,
+                refresh_failed: false,
                 selection,
                 generation: 1,
                 checked_at: Instant::now(),
@@ -142,12 +177,20 @@ impl NetworkMonitor {
         }
     }
 
+    pub(crate) fn last_wake(&self) -> Option<u64> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last_wake
+    }
+
     /// Returns the cached network snapshot immediately without blocking on
     /// route or interface inspection. When the refresh interval has elapsed,
     /// at most one background task updates the snapshot.
     pub async fn snapshot(&self) -> NetworkSnapshot {
         let (snapshot, stale) = {
-            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.observe_sleep(suspended());
             (
                 NetworkSnapshot {
                     selection: state.selection.clone(),
@@ -159,11 +202,21 @@ impl NetworkMonitor {
         };
         if stale && let Ok(mut default_route) = self.refresh_lock.clone().try_lock_owned() {
             let state = self.state.clone();
+            let generation = snapshot.generation;
+            if default_route.wake_generation != generation {
+                default_route.wake_generation = generation;
+                default_route.checked_at = None;
+            }
             let pinned_ip = self.pinned_ip;
             drop(tokio::task::spawn_blocking(move || {
                 let detected = detect_egress(pinned_ip, &mut default_route);
                 let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                if generation != state.generation {
+                    return;
+                }
                 state.checked_at = Instant::now();
+                let repeated = state.refresh_failed;
+                state.refresh_failed = detected.is_err();
                 match detected {
                     Ok(selection) => {
                         if state.update(selection) {
@@ -175,6 +228,7 @@ impl NetworkMonitor {
                             );
                         }
                     }
+                    Err(_) if repeated => {}
                     Err(error) => crate::perftrace::diagnostic(
                         "network.refresh",
                         &[("status", "error".to_owned()), ("error", error.to_string())],
@@ -187,6 +241,14 @@ impl NetworkMonitor {
 }
 
 impl MonitorState {
+    fn observe_sleep(&mut self, total: Duration) {
+        if total.saturating_sub(self.suspended) >= Duration::from_secs(1) {
+            self.suspended = total;
+            self.last_wake = Some(crate::diagnostics::unix_now());
+            self.generation = self.generation.wrapping_add(1).max(1);
+            self.checked_at = Instant::now() - REFRESH_INTERVAL;
+        }
+    }
     fn update(&mut self, selection: EgressSelection) -> bool {
         if self.selection != selection {
             self.selection = selection;
@@ -270,6 +332,7 @@ impl NetworkSnapshot {
 
     pub(crate) fn egress_key(&self) -> EgressKey {
         EgressKey {
+            generation: self.generation,
             interface_index: self.selection.interface_index,
             ipv4: self.selection.ipv4,
             ipv6: self.selection.ipv6,
@@ -812,6 +875,9 @@ mod tests {
         };
         let mut state = MonitorState {
             selection: first.clone(),
+            suspended: suspended(),
+            last_wake: None,
+            refresh_failed: false,
             generation: 7,
             checked_at: Instant::now(),
         };
@@ -819,6 +885,11 @@ mod tests {
         assert_eq!(state.generation, 7);
         state.update(second);
         assert_eq!(state.generation, 8);
+        let slept = state.suspended + Duration::from_secs(60);
+        state.observe_sleep(slept);
+        state.observe_sleep(slept);
+        assert_eq!(state.generation, 9);
+        assert!(state.last_wake.is_some());
     }
 
     #[test]
