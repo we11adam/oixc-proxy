@@ -78,6 +78,32 @@ pub struct EchDialer {
     last_success: Arc<Mutex<Option<(u64, SocketAddr)>>>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("TLS peer disconnected during handshake")]
+struct HandshakeDisconnect;
+
+fn handshake_error(error: io::Error) -> anyhow::Error {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+    ) && error
+        .get_ref()
+        .is_none_or(|source| !source.is::<rustls::Error>())
+    {
+        anyhow::Error::new(error).context(HandshakeDisconnect)
+    } else {
+        error.into()
+    }
+}
+
+async fn retry_handshake(error: Option<&anyhow::Error>) -> bool {
+    if error.is_some_and(|error| error.is::<HandshakeDisconnect>()) {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        return true;
+    }
+    false
+}
+
 impl TransportContext {
     #[cfg(test)]
     pub(crate) async fn test_roots(&self, roots: rustls::RootCertStore) {
@@ -125,6 +151,18 @@ impl TransportContext {
     /// AnyTLS uses ordinary verified TLS, and a second TLS layer for CDN nodes.
     /// A trust refresh retries only the carrier, before AnyTLS authentication.
     pub(crate) async fn dial_anytls(
+        &self,
+        proxy: &Proxy,
+        last_success: &Mutex<Option<(u64, SocketAddr)>>,
+    ) -> Result<(super::websocket::BoxStream, SocketAddr, u64)> {
+        let result = self.anytls_attempt(proxy, last_success).await;
+        if retry_handshake(result.as_ref().err()).await {
+            return self.anytls_attempt(proxy, last_success).await;
+        }
+        result
+    }
+
+    async fn anytls_attempt(
         &self,
         proxy: &Proxy,
         last_success: &Mutex<Option<(u64, SocketAddr)>>,
@@ -204,7 +242,8 @@ impl TransportContext {
                         .map_err(|_| anyhow::anyhow!("invalid AnyTLS CDN name"))?,
                     raw,
                 )
-                .await?;
+                .await
+                .map_err(handshake_error)?;
             if outer
                 .get_ref()
                 .1
@@ -231,7 +270,8 @@ impl TransportContext {
                             .map_err(|_| anyhow::anyhow!("invalid AnyTLS SNI"))?,
                         raw,
                     )
-                    .await?,
+                    .await
+                    .map_err(handshake_error)?,
             )
         };
         Ok((stream, local, network.generation()))
@@ -307,14 +347,17 @@ impl EchDialer {
     pub async fn dial(&self) -> Result<EchConnection> {
         let started = Instant::now();
         let mut timings = DialTimings::default();
-        let result = timeout(self.timeout, self.dial_inner(&mut timings))
-            .await
-            .unwrap_or_else(|_| {
-                Err(
-                    io::Error::new(io::ErrorKind::TimedOut, "ECH-TLS node connection timed out")
-                        .into(),
-                )
-            });
+        let result = timeout(self.timeout, async {
+            let result = self.dial_inner(&mut timings).await;
+            if retry_handshake(result.as_ref().err()).await {
+                return self.dial_inner(&mut timings).await;
+            }
+            result
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "ECH-TLS node connection timed out").into())
+        });
         timings.finish();
         timings.total_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.diagnostics
@@ -444,7 +487,7 @@ impl EchDialer {
                 ],
             );
         }
-        let stream = stream?;
+        let stream = stream.map_err(handshake_error)?;
         let connection = stream.get_ref().1;
         if connection.protocol_version() != Some(ProtocolVersion::TLSv1_3) {
             bail!("ECH transport did not negotiate TLS 1.3");
@@ -1102,6 +1145,20 @@ mod tests {
                 .kind(),
             io::ErrorKind::AddrNotAvailable
         );
+    }
+
+    #[test]
+    fn only_handshake_disconnects_are_retried() {
+        for kind in [io::ErrorKind::UnexpectedEof, io::ErrorKind::ConnectionReset] {
+            assert!(handshake_error(kind.into()).is::<HandshakeDisconnect>());
+        }
+        for kind in [
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::Interrupted,
+        ] {
+            assert!(!handshake_error(kind.into()).is::<HandshakeDisconnect>());
+        }
     }
 
     #[test]
