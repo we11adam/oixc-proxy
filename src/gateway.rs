@@ -429,8 +429,13 @@ impl GatewayManager {
         } else {
             &router.raw_filtered
         };
+        let generation = match &transport {
+            Some(context) => context.network_generation().await,
+            None => 0,
+        };
         let document = self
             .raw
+            .for_network(generation)
             .render(nodes, move |host| {
                 let transport = transport.clone();
                 async move {

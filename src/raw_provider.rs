@@ -135,14 +135,22 @@ fn supported(proxy: &Proxy) -> bool {
 
 #[derive(Clone)]
 pub(crate) struct RawProvider {
-    last_good: Arc<Mutex<HashMap<String, IpAddr>>>,
+    generation: u64,
+    last_good: Arc<Mutex<HashMap<String, LastAddress>>>,
     // Shared across requests, not just across workers of a single request.
     limit: Arc<Semaphore>,
+}
+
+struct LastAddress {
+    ip: IpAddr,
+    generation: u64,
+    expires: tokio::time::Instant,
 }
 
 impl Default for RawProvider {
     fn default() -> Self {
         Self {
+            generation: 0,
             last_good: Arc::default(),
             limit: Arc::new(Semaphore::new(CONCURRENCY)),
         }
@@ -150,6 +158,12 @@ impl Default for RawProvider {
 }
 
 impl RawProvider {
+    pub(crate) fn for_network(&self, generation: u64) -> Self {
+        Self {
+            generation,
+            ..self.clone()
+        }
+    }
     async fn resolve<F, Fut>(&self, host: String, lookup: F) -> String
     where
         F: FnOnce(String) -> Fut,
@@ -171,14 +185,29 @@ impl RawProvider {
             if last_good.len() >= MAX_LAST_GOOD_ENTRIES && !last_good.contains_key(&key) {
                 last_good.clear();
             }
-            last_good.insert(key, *ip);
+            if last_good
+                .get(&key)
+                .is_none_or(|entry| entry.generation <= self.generation)
+            {
+                last_good.insert(
+                    key,
+                    LastAddress {
+                        ip: *ip,
+                        generation: self.generation,
+                        expires: tokio::time::Instant::now() + Duration::from_secs(300),
+                    },
+                );
+            }
             return ip.to_string();
         }
         self.last_good
             .lock()
             .await
             .get(&key)
-            .map(ToString::to_string)
+            .filter(|entry| {
+                entry.generation == self.generation && entry.expires > tokio::time::Instant::now()
+            })
+            .map(|entry| entry.ip.to_string())
             .unwrap_or(host)
     }
 
@@ -622,6 +651,28 @@ mod tests {
         assert_eq!(nodes.skipped, invalid.len());
         assert!(nodes.nodes.is_empty());
         assert_eq!(RawNodes::new(&[base]).skipped, 0);
+    }
+
+    #[tokio::test]
+    async fn fallback_is_scoped_and_expires() {
+        let raw = RawProvider::default();
+        let host = "node.test".to_string();
+        raw.resolve(host.clone(), |_| async {
+            Ok(vec!["192.0.2.1".parse().unwrap()])
+        })
+        .await;
+        assert_eq!(
+            raw.for_network(2)
+                .resolve(host.clone(), |_| async { Ok(vec![]) })
+                .await,
+            host
+        );
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(301)).await;
+        assert_eq!(
+            raw.resolve(host.clone(), |_| async { Ok(vec![]) }).await,
+            host
+        );
     }
 
     #[tokio::test]
