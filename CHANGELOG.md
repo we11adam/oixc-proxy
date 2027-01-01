@@ -4,6 +4,19 @@
 
 本文件记录 `oixc-proxy` 各版本中值得注意的变更。版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.12.0] - 2027-01-01
+
+### 新功能
+
+- 可通过 `lan-auth-username` 和 `lan-auth-password` 为远程 Surge、Clash、raw 和 `/status` 请求开启 HTTP Basic 鉴权，支持热重载。远程 raw 仍需显式开启 `allow-remote-raw-provider`。
+- 新增实验性团队支持。`teams` 可查询席位和用量，`team-member-id` 和 `team-token` 分别用于选择席位和配置独立团队凭据。各席位缓存相互隔离，切换失败保留原目录。**尚未实现新版设备登记与设备证明，要求这些凭据的面板会拒绝团队节点请求。**
+
+### 网络恢复
+
+- 双栈 DNS 可先返回可用地址并在后台补齐结果。备用 DNS 错峰查询，节点拨号失败或停滞时可在原时限内重查地址。raw 导出的兜底地址仅在同一网络代次内保留 5 分钟。
+- Snell、AnyTLS 和 CDN 外层 TLS 握手被重置或提前关闭时，鉴权前等待 300 毫秒后重试一次。
+- macOS 和 Linux 唤醒后重新检查出口、清理旧空闲连接并重新调度节点刷新，服务端冷却计入休眠时间。`/status` 和 `diagnose` 显示最近唤醒时间、刷新阶段和剩余等待时间。
+
 ## [0.11.1] - 2026-11-26
 
 ### 修复
@@ -231,6 +244,7 @@
 - DNS 与 TCP 竞速：共享传输上下文、合并签名 DNS 查询、A/AAAA 并发查询、错开的连接尝试。
 - 拨号时间预算、采样的性能 tracing 和连接复用调优。
 
+[0.12.0]: https://github.com/we11adam/oixc-proxy/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/we11adam/oixc-proxy/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/we11adam/oixc-proxy/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/we11adam/oixc-proxy/compare/v0.9.0...v0.10.0

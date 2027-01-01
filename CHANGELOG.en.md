@@ -4,6 +4,19 @@
 
 Notable changes to `oixc-proxy` are recorded in this file. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.12.0] - 2027-01-01
+
+### Added
+
+- Set `lan-auth-username` and `lan-auth-password` to enable reloadable HTTP Basic authentication for remote Surge, Clash, raw and `/status` requests. Remote raw access still requires `allow-remote-raw-provider`.
+- Experimental team support includes seat and usage queries with `teams`, seat selection with `team-member-id`, standalone credentials with `team-token`, isolated seat caches and transactional switching. **Device enrollment and proof are pending. Panels requiring them will reject team catalog requests.**
+
+### Network recovery
+
+- Dual-stack DNS returns usable addresses early and completes lookups in the background. Backup resolvers start on a staggered schedule. Failed or stalled dials can refresh addresses within the original deadline. Raw fallback addresses expire after five minutes or a network change.
+- Snell, AnyTLS and outer CDN TLS handshakes retry once after 300 ms if the peer resets or closes the connection before authentication.
+- On macOS and Linux, waking rechecks egress, prunes stale idle connections and reschedules catalog refreshes. Sleep counts toward server cooldowns. `/status` and `diagnose` report the last wake, refresh phase and remaining wait.
+
 ## [0.11.1] - 2026-11-26
 
 ### Fixed
@@ -231,6 +244,7 @@ First Rust release.
 - DNS and TCP racing: a shared transport context, coalesced signed DNS queries, concurrent A/AAAA lookups and staggered connection attempts.
 - Dial time budgets, sampled performance tracing and connection reuse tuning.
 
+[0.12.0]: https://github.com/we11adam/oixc-proxy/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/we11adam/oixc-proxy/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/we11adam/oixc-proxy/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/we11adam/oixc-proxy/compare/v0.9.0...v0.10.0
