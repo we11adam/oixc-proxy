@@ -81,7 +81,7 @@ impl GatewayContext {
         Ok(Self::new(
             self.outbound_ip,
             self.udp_relay_advertised,
-            derive_routing_secret(&new.access_token)?,
+            derive_routing_secret(&new.account_key())?,
             if old.dial_concurrency == new.dial_concurrency {
                 self.dial_limit.clone()
             } else {

@@ -53,6 +53,19 @@ impl CatalogCache {
             .map(|time| time.as_secs())
     }
 
+    pub(crate) fn for_runtime(path: &Path, runtime: &crate::config::RuntimeConfig) -> Self {
+        use crate::config::Account;
+        let mut cache = Self::beside_config(path, &runtime.account_key());
+        match runtime.account {
+            Account::Personal => {}
+            Account::Seat(id) => cache
+                .path
+                .set_file_name(format!("nodes-cache.team-{id}.yaml")),
+            Account::TeamToken => cache.path.set_file_name("nodes-cache.team-token.yaml"),
+        }
+        cache
+    }
+
     pub fn beside_config(config_path: &Path, access_token: &str) -> Self {
         let directory = config_path.parent().unwrap_or_else(|| Path::new("."));
         Self {
@@ -249,6 +262,37 @@ proxies:
       skip-cert-verify: false
       preconnect: 0
 "#;
+
+    #[test]
+    fn team_seats_and_direct_tokens_have_independent_catalogs() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("service.conf");
+        let cache = |text: &str| {
+            let cfg = crate::config::proxy_config_from_bytes(text.as_bytes()).unwrap();
+            CatalogCache::for_runtime(&path, &cfg.runtime)
+        };
+        let managed = ManagedConfig::parse(YAML.as_bytes()).unwrap();
+        let personal = cache("token=test");
+        let seat = cache("token=test\nteam-member-id=7");
+        let other = cache("token=test\nteam-member-id=8");
+        let direct = cache("team-token=test");
+        personal.store(&managed).unwrap();
+        assert!(seat.load().is_none());
+        seat.store(&managed).unwrap();
+        assert!(direct.load().is_none());
+        assert!(other.load().is_none());
+        assert!(cache("token=other\nteam-member-id=7").load().is_none());
+        seat.revoke().unwrap();
+        assert!(personal.load().is_some());
+        for invalid in [
+            "token=test\nteam-member-id=0",
+            "token=test\nteam-member-id=2147483648",
+            "team-token=test\ntoken=test",
+            "team-token=test\nteam-member-id=1",
+        ] {
+            assert!(crate::config::proxy_config_from_bytes(invalid.as_bytes()).is_err());
+        }
+    }
 
     #[test]
     fn store_and_load_round_trip() {

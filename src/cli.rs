@@ -32,13 +32,14 @@ const SHUTDOWN_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const USAGE: &str = "Usage:
   oixc-proxy traffic [--config PATH | --file PATH] [--all] [--from TIME] [--to TIME] [--json]
   oixc-proxy login [--config PATH] --output PATH
+  oixc-proxy teams [--config PATH]
   oixc-proxy information [--config PATH] --output PATH
   oixc-proxy preview-nodes [--config PATH] [--refresh] [--disable-node-filter]
   oixc-proxy refresh-nodes [--config PATH]
   oixc-proxy reload-config [--config PATH]
   oixc-proxy diagnose [--config PATH] --output PATH
-  oixc-proxy serve [--config PATH] [--disable-node-filter] [--traffic-file PATH]
-  oixc-proxy serve-map [--token-file PATH] [--listen IP] [--base-port PORT] [--disable-node-filter] [--traffic-file PATH]
+  oixc-proxy serve [--config PATH] [--team-member-id ID] [--disable-node-filter] [--traffic-file PATH]
+  oixc-proxy serve-map [--token-file PATH] [--team-member-id ID] [--listen IP] [--base-port PORT] [--disable-node-filter] [--traffic-file PATH]
   oixc-proxy version
   oixc-proxy install-launch-agent [--config PATH]
   oixc-proxy install-systemd [--config PATH]
@@ -92,6 +93,7 @@ pub async fn run(args: Vec<String>) -> i32 {
     let result = match args[0].as_str() {
         "traffic" => run_traffic(&args[1..]),
         "login" => run_login(&args[1..]).await,
+        "teams" | "--teams" => run_teams(&args[1..]).await,
         "information" => run_information(&args[1..]).await,
         "preview-nodes" => run_preview_nodes(&args[1..]).await,
         "refresh-nodes" => run_control(&args[1..], crate::control::Command::RefreshNodes).await,
@@ -217,7 +219,11 @@ fn run_traffic(args: &[String]) -> Result<()> {
 }
 
 fn serve_flags(args: &[String], map: bool) -> Result<HashMap<String, Option<String>>> {
-    let mut allowed = vec![("disable-node-filter", false), ("traffic-file", true)];
+    let mut allowed = vec![
+        ("team-member-id", true),
+        ("disable-node-filter", false),
+        ("traffic-file", true),
+    ];
     if map {
         allowed.extend([
             ("token-file", true),
@@ -332,6 +338,9 @@ async fn run_login(args: &[String]) -> Result<()> {
     let content = crate::config::read_proxy_config(&config_path)?;
     let service = crate::config::proxy_config_from_bytes(&content)?;
     let content = std::str::from_utf8(&content).context("read proxy config")?;
+    if service.runtime.account == crate::config::Account::TeamToken {
+        bail!("team-token is used directly and cannot be rebound");
+    }
     let template = replace_config_token(content, &service.runtime.access_token, "pending")?;
     let network = service_network(service.outbound_ip);
     let client = api_client(&service.runtime, &network).await?;
@@ -410,6 +419,18 @@ fn version_string() -> String {
     )
 }
 
+async fn run_teams(args: &[String]) -> Result<()> {
+    let flags = parse_flags(args, &[("config", true)])?;
+    let service = load_proxy_config(&flag_path(&flags, "config", &default_proxy_config_path()?))?;
+    let network = service_network(service.outbound_ip);
+    let seats = api_client(&service.runtime, &network)
+        .await?
+        .teams()
+        .await?;
+    println!("{}", serde_json::to_string_pretty(&seats)?);
+    Ok(())
+}
+
 async fn run_information(args: &[String]) -> Result<()> {
     let default = default_proxy_config_path()?;
     let flags = parse_flags(args, &[("config", true), ("output", true)])?;
@@ -440,7 +461,7 @@ async fn run_preview_nodes(args: &[String]) -> Result<()> {
     )?;
     let config_path = flag_path(&flags, "config", &default);
     let service = load_proxy_config(&config_path)?;
-    let cache = CatalogCache::beside_config(&config_path, &service.runtime.access_token);
+    let cache = CatalogCache::for_runtime(&config_path, &service.runtime);
     let cached = if flags.contains_key("refresh") {
         None
     } else {
@@ -508,6 +529,7 @@ struct CatalogService {
     context: GatewayContext,
     manager: Arc<GatewayManager>,
     disable_filter: bool,
+    account_override: Option<crate::config::Account>,
     events: crate::diagnostics::EventLog,
     backoff: crate::catalog_refresh::RefreshBackoff,
 }
@@ -535,8 +557,9 @@ impl CatalogService {
     }
 
     async fn reload_inner(&mut self, path: &Path) -> Result<()> {
-        let next = load_proxy_config(path)
+        let mut next = load_proxy_config(path)
             .map_err(|_| anyhow::anyhow!("invalid configuration; active configuration retained"))?;
+        apply_seat(&mut next.runtime, self.account_override)?;
         if next.listen != self.service.listen
             || next.nodelist_listen != self.service.nodelist_listen
             || next.outbound_ip != self.service.outbound_ip
@@ -545,7 +568,8 @@ impl CatalogService {
         {
             bail!("listener, egress and UDP binding changes require a restart");
         }
-        let account_changed = next.runtime.access_token != self.service.runtime.access_token;
+        let account_changed = next.runtime.account != self.service.runtime.account
+            || next.runtime.access_token != self.service.runtime.access_token;
         let api_changed = next.runtime.api_base_url != self.service.runtime.api_base_url
             || next.runtime.api_fallback_urls != self.service.runtime.api_fallback_urls
             || next.runtime.app_secret != self.service.runtime.app_secret;
@@ -571,7 +595,7 @@ impl CatalogService {
             &context,
             if reusable { Some(&previous) } else { None },
         )?;
-        let cache = CatalogCache::beside_config(path, &next.runtime.access_token);
+        let cache = CatalogCache::for_runtime(path, &next.runtime);
         self.manager.replace(router).await?;
         if let Some(snapshot) = fetched {
             self.manager
@@ -705,6 +729,26 @@ impl CatalogService {
     }
 }
 
+fn seat_override(
+    flags: &HashMap<String, Option<String>>,
+) -> Result<Option<crate::config::Account>> {
+    flags
+        .get("team-member-id")
+        .and_then(Option::as_deref)
+        .map(crate::config::Account::seat)
+        .transpose()
+}
+
+fn apply_seat(runtime: &mut RuntimeConfig, seat: Option<crate::config::Account>) -> Result<()> {
+    if let Some(account) = seat {
+        if runtime.account == crate::config::Account::TeamToken {
+            bail!("team-token cannot be combined with --team-member-id");
+        }
+        runtime.account = account;
+    }
+    Ok(())
+}
+
 async fn run_serve(
     args: &[String],
     mut shutdown: tokio::sync::watch::Receiver<bool>,
@@ -714,11 +758,13 @@ async fn run_serve(
     let flags = serve_flags(args, false)?;
     let config_path = flag_path(&flags, "config", &default);
     let disable_node_filter = flags.contains_key("disable-node-filter");
-    let service = load_proxy_config(&config_path)?;
+    let mut service = load_proxy_config(&config_path)?;
+    let account_override = seat_override(&flags)?;
+    apply_seat(&mut service.runtime, account_override)?;
     let events = crate::diagnostics::EventLog::default();
     crate::perftrace::configure(service.runtime.perf_trace_sample_every);
     let network = service_network(service.outbound_ip);
-    let cache = CatalogCache::beside_config(&config_path, &service.runtime.access_token);
+    let cache = CatalogCache::for_runtime(&config_path, &service.runtime);
     let (initial, from_cache) = if let Some(cached) = cache.load_snapshot() {
         (cached, true)
     } else {
@@ -728,7 +774,7 @@ async fn run_serve(
     };
     let managed = initial.managed;
     let published = published_proxies(&managed, disable_node_filter, &service.runtime.node_filter)?;
-    let routing_secret = derive_routing_secret(&service.runtime.access_token)?;
+    let routing_secret = derive_routing_secret(&service.runtime.account_key())?;
     let transport = Arc::new(TransportContext::built_in_with_network(network.clone())?);
     let catalog_refresh = transport.catalog_refresh.clone();
     let dial_limit = Arc::new(Semaphore::new(service.runtime.dial_concurrency));
@@ -822,6 +868,7 @@ async fn run_serve(
         context: gateway_context,
         manager: manager.clone(),
         disable_filter: disable_node_filter,
+        account_override,
         events,
         backoff: Default::default(),
     };
@@ -973,6 +1020,7 @@ async fn run_serve_map(
         return Err(UsageError("--token-file cannot be empty".to_owned()).into());
     }
     let mut runtime = load_token_file(&token_file)?;
+    apply_seat(&mut runtime, seat_override(&flags)?)?;
     runtime.node_filter = crate::nodes::NodeFilter::new(
         flags
             .get("node-filter-lines")
@@ -1369,6 +1417,7 @@ async fn api_client(runtime: &RuntimeConfig, network: &NetworkMonitor) -> Result
         runtime.request_timeout,
         &snapshot,
     )?
+    .with_account(runtime.account)
     .with_fallback_urls(runtime.api_fallback_urls.clone())
 }
 
@@ -2032,9 +2081,28 @@ mod tests {
             context,
             manager,
             disable_filter: false,
+            account_override: None,
             events: crate::diagnostics::EventLog::default(),
             backoff: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn failed_team_switch_keeps_personal_router_and_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.conf");
+        let mut service = cached_catalog_for_test(&path).await;
+        let original = service.manager.current().await.unwrap();
+        std::fs::write(&path,"token=test\nteam-member-id=7\napi-base-url=https://127.0.0.1:9\nrequest-timeout=100ms\n").unwrap();
+        assert!(service.reload(&path).await.is_err());
+        assert_eq!(
+            service.service.runtime.account,
+            crate::config::Account::Personal
+        );
+        assert!(Arc::ptr_eq(
+            &original,
+            &service.manager.current().await.unwrap()
+        ));
     }
 
     #[tokio::test]
@@ -2309,6 +2377,7 @@ mod tests {
             context,
             manager: manager.clone(),
             disable_filter: false,
+            account_override: None,
             events: crate::diagnostics::EventLog::default(),
             backoff: Default::default(),
         };

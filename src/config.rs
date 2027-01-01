@@ -15,8 +15,28 @@ const DEFAULT_LISTEN: &str = "127.0.0.1:6172";
 const DEFAULT_NODELIST_LISTEN: &str = "127.0.0.1:6173";
 const MAX_PROXY_CONFIG_BYTES: usize = 64 << 10;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Account {
+    #[default]
+    Personal,
+    TeamToken,
+    Seat(u32),
+}
+
+impl Account {
+    pub fn seat(value: &str) -> Result<Self> {
+        let id = value
+            .parse::<u32>()
+            .ok()
+            .filter(|id| (1..=i32::MAX as u32).contains(id))
+            .context("team-member-id must be in 1..=2147483647")?;
+        Ok(Self::Seat(id))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RuntimeConfig {
+    pub account: Account,
     pub access_token: String,
     pub lan_auth: Option<[u8; 32]>,
     pub app_secret: String,
@@ -43,8 +63,17 @@ pub struct RuntimeConfig {
 }
 
 impl RuntimeConfig {
+    pub fn account_key(&self) -> std::borrow::Cow<'_, str> {
+        match self.account {
+            Account::Personal => std::borrow::Cow::Borrowed(&self.access_token),
+            Account::TeamToken => format!("team-token\0{}", self.access_token).into(),
+            Account::Seat(id) => format!("team-seat:{id}\0{}", self.access_token).into(),
+        }
+    }
+
     pub fn same_client_settings(&self, other: &Self) -> bool {
-        self.access_token == other.access_token
+        self.account == other.account
+            && self.access_token == other.access_token
             && self.request_timeout == other.request_timeout
             && self.dial_concurrency == other.dial_concurrency
             && self.per_node_dial_concurrency == other.per_node_dial_concurrency
@@ -140,11 +169,17 @@ pub(crate) fn read_proxy_config(path: &Path) -> Result<Vec<u8>> {
 
 pub(crate) fn proxy_config_from_bytes(content: &[u8]) -> Result<ProxyConfig> {
     let values = parse_proxy_config(content)?;
-    let token = values
-        .get("token")
-        .filter(|value| !value.is_empty())
-        .cloned()
-        .context("proxy config requires token")?;
+    let (token, account) = match (
+        values.get("token"),
+        values.get("team-token"),
+        values.get("team-member-id"),
+    ) {
+        (Some(token), None, None) => (token.clone(), Account::Personal),
+        (Some(token), None, Some(id)) => (token.clone(), Account::seat(id)?),
+        (None, Some(token), None) => (token.clone(), Account::TeamToken),
+        (None, None, _) => bail!("proxy config requires token or team-token"),
+        _ => bail!("team-token cannot be combined with token or team-member-id"),
+    };
 
     let listen = parse_listen("listen", listen_value(&values)?, DEFAULT_LISTEN)?;
     let nodelist_listen = parse_listen(
@@ -219,6 +254,7 @@ pub(crate) fn proxy_config_from_bytes(content: &[u8]) -> Result<ProxyConfig> {
             ..FileConfig::default()
         },
     )?;
+    runtime.account = account;
     runtime.lan_auth = match (
         values.get("lan-auth-username"),
         values.get("lan-auth-password"),
@@ -368,6 +404,7 @@ fn runtime_from_raw(config_dir: &Path, raw: FileConfig) -> Result<RuntimeConfig>
     }
 
     Ok(RuntimeConfig {
+        account: Account::Personal,
         access_token,
         app_secret,
         api_base_url,
@@ -420,6 +457,8 @@ fn parse_proxy_config(content: &[u8]) -> Result<HashMap<String, String>> {
     let text = std::str::from_utf8(content).context("read proxy config")?;
     let allowed = [
         "token",
+        "team-token",
+        "team-member-id",
         "api-base-url",
         "api-fallback-urls",
         "node-filter-lines",

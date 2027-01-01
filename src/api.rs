@@ -11,6 +11,7 @@ use serde::Deserialize;
 use sha2::Sha256;
 use url::Url;
 
+use crate::config::Account;
 use crate::diagnostics::{ApiFailure, ErrorKind, http_error_kind};
 use crate::network::NetworkSnapshot;
 
@@ -33,6 +34,7 @@ pub struct ManagedResponse {
 }
 
 pub struct Client {
+    account: Account,
     base_url: Url,
     fallback_urls: Vec<Url>,
     access_token: String,
@@ -108,6 +110,7 @@ impl Client {
         }
         let http = builder.build().context("create API HTTP client")?;
         Ok(Self {
+            account: Account::Personal,
             base_url,
             fallback_urls: Vec::new(),
             access_token,
@@ -115,6 +118,11 @@ impl Client {
             http,
             timeout,
         })
+    }
+
+    pub(crate) fn with_account(mut self, account: Account) -> Self {
+        self.account = account;
+        self
     }
 
     pub fn with_fallback_urls(mut self, urls: Vec<Url>) -> Result<Self> {
@@ -175,6 +183,16 @@ impl Client {
         .await
     }
 
+    pub async fn teams(&self) -> Result<Vec<serde_json::Value>> {
+        let body = self
+            .with_fallback(INFORMATION_PATH, |mut endpoint, budget| {
+                endpoint.set_query(Some("include_teams=1&include_team_details=1"));
+                self.information_at(endpoint, budget)
+            })
+            .await?;
+        team_seats(&body)
+    }
+
     /// Explicit token import/login: obtain a token owned by oixCloud Helper.
     /// Never retry this mutation: a lost response may already have issued a token.
     pub async fn rebind_token(&self) -> Result<String> {
@@ -229,7 +247,11 @@ impl Client {
             .context("system clock is before Unix epoch")?
             .as_secs()
             .to_string();
-        self.with_fallback(MANAGED_NODES_PATH, |endpoint, budget| {
+        let path = match self.account {
+            Account::Seat(id) => format!("/api/v1/managed/device/team/{id}/direct"),
+            Account::Personal | Account::TeamToken => MANAGED_NODES_PATH.to_owned(),
+        };
+        self.with_fallback(&path, |endpoint, budget| {
             self.get_managed_config(endpoint, budget, &timestamp, &recipient, &identity)
         })
         .await
@@ -303,12 +325,84 @@ impl Client {
             bail!("decoded managed config exceeds {MAX_RESPONSE_BYTES} bytes");
         }
         let config = decrypt_age(&armored, identity)?;
-        let userinfo = envelope
-            .userinfo
-            .as_str()
-            .and_then(crate::subscription::UserInfo::parse);
+        let userinfo =
+            subscription_info(self.account, envelope.userinfo.as_str().unwrap_or_default())?;
         Ok(ManagedResponse { config, userinfo })
     }
+}
+
+fn subscription_info(account: Account, raw: &str) -> Result<Option<crate::subscription::UserInfo>> {
+    let mut fields = Vec::new();
+    let mut member = None;
+    for field in raw.split(';') {
+        if let Some((key, value)) = field.trim().split_once('=')
+            && key.trim() == "team_member_id"
+        {
+            if member.is_some() {
+                bail!("ambiguous team subscription identity");
+            }
+            member = Some(Account::seat(value.trim())?);
+        } else {
+            fields.push(field);
+        }
+    }
+    match account {
+        Account::Seat(_) if member != Some(account) => bail!("team subscription identity mismatch"),
+        Account::Personal if member.is_some() => {
+            bail!("unexpected team subscription; configure team-token or team-member-id")
+        }
+        Account::TeamToken if member.is_none() => bail!("team subscription identity missing"),
+        _ => {}
+    }
+    Ok(crate::subscription::UserInfo::parse(&fields.join(";")))
+}
+
+fn team_seats(body: &[u8]) -> Result<Vec<serde_json::Value>> {
+    use serde_json::{Value, json};
+    let response: Value =
+        serde_json::from_slice(body).map_err(|_| api_failure(ErrorKind::InvalidResponse, None))?;
+    if let Some(code) = response["ret"].as_i64()
+        && code != 200
+    {
+        let status = u16::try_from(code).unwrap_or(0);
+        return Err(api_failure(http_error_kind(status), Some(status)));
+    }
+    let data = response.get("data").unwrap_or(&response);
+    if !data.is_object()
+        || (!data["teams"].is_array()
+            && data.get("team_member_id").is_none()
+            && data.get("team_token").is_none())
+    {
+        bail!("panel did not return team details");
+    }
+    let mut entries = match data.get("teams") {
+        Some(Value::Array(teams)) => teams.iter().collect::<Vec<_>>(),
+        None | Some(Value::Null) => Vec::new(),
+        _ => bail!("invalid team list"),
+    };
+    if entries.is_empty() && data.get("team_member_id").is_some() {
+        entries.push(data);
+    }
+    let mut seats = Vec::new();
+    for team in entries {
+        let id = team["team_member_id"]
+            .as_u64()
+            .or_else(|| team["team_member_id"].as_str()?.parse().ok())
+            .filter(|id| (1..=i32::MAX as u64).contains(id))
+            .context("invalid team member ID")?;
+        let usage = &team["member_usage"];
+        let pool = &team["pool"];
+        let number = |value: &Value| value.as_u64().or_else(|| value.as_str()?.parse().ok());
+        seats.push(json!({
+            "team_member_id":id,
+            "name":team["team_name"].as_str().or_else(||team["name"].as_str()),
+            "status":team["status"].as_str(),
+            "status_reason":team["status_reason"].as_str(),
+            "pool":{"used":number(&pool["used"]),"traffic":number(&pool["traffic"])},
+            "member_usage":{"today_used":number(&usage["today_used"]),"month_used":number(&usage["month_used"]),"used":number(&usage["used"])}
+        }));
+    }
+    Ok(seats)
 }
 
 fn parse_rebound_token(body: &[u8]) -> Result<String> {
@@ -539,6 +633,50 @@ mod tests {
             String::from_utf8(bytes).unwrap()
         });
         (url, task)
+    }
+
+    #[tokio::test]
+    async fn seat_never_falls_back_to_personal_subscription() {
+        let (url, request) = mock_response(403, "denied").await;
+        let mut client = fallback_client().with_account(Account::Seat(13));
+        client.base_url = url;
+        assert!(client.fetch_managed().await.is_err());
+        assert!(
+            request
+                .await
+                .unwrap()
+                .starts_with("GET /api/v1/managed/device/team/13/direct HTTP/1.1")
+        );
+        let info = "upload=1;download=2;total=9;team_member_id=13";
+        assert_eq!(
+            subscription_info(Account::Seat(13), info)
+                .unwrap()
+                .unwrap()
+                .total,
+            9
+        );
+        assert!(subscription_info(Account::Seat(14), info).is_err());
+        assert!(subscription_info(Account::Personal, info).is_err());
+        assert!(subscription_info(Account::Seat(13), "").is_err());
+        assert!(subscription_info(Account::TeamToken, info).is_ok());
+        assert!(
+            subscription_info(Account::TeamToken, "team_member_id=1;team_member_id=2").is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn teams_only_returns_seat_and_usage_fields() {
+        let (url,request)=mock_response(200,r#"{"ret":200,"data":{"teams":[{"team_member_id":13,"team_name":"work","token":"secret","pool":{"traffic":50,"key":"secret"},"member_usage":{"today_used":"3"}}]}}"#).await;
+        let mut client = fallback_client();
+        client.base_url = url;
+        client.fallback_urls.clear();
+        let seats = client.teams().await.unwrap();
+        assert_eq!(seats[0]["member_usage"]["today_used"], 3);
+        assert_eq!(seats[0]["pool"]["traffic"], 50);
+        assert!(!seats[0].to_string().contains("secret"));
+        assert!(request.await.unwrap().starts_with(
+            "POST /api/v1/information?include_teams=1&include_team_details=1 HTTP/1.1"
+        ));
     }
 
     #[tokio::test]
