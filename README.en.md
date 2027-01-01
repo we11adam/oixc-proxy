@@ -180,11 +180,15 @@ Remote fetch, validation or cache-write failures **fail closed with HTTP 503, ne
 
 ### Network recovery, revocation and retries
 
-API and ordinary node names share DNS recovery. System resolution gets up to one second; failures, empty usable results or answers consisting only of `198.18.0.0/15` Fake-IP addresses trigger physical-egress queries to `223.5.5.5:53`, then `119.29.29.29:53`. UDP failures and truncated replies can recover over TCP to the same server. Shared recovery has a nine-second budget; callers retain their own deadlines and canceling one caller does not cancel other waiters. Positive answers are cached for 60 seconds per network snapshot, with up to 1024 cache entries and 1024 pending lookups. Signed private DNS retains its server, signature and cache policy, adding bounded TCP recovery and cancellation isolation. TLS names and certificate checks are unchanged.
+API and ordinary node names share DNS recovery. System resolution gets up to one second; failures, empty usable results or answers consisting only of `198.18.0.0/15` Fake-IP addresses trigger physical-egress queries to `223.5.5.5:53`, starting `119.29.29.29:53` in parallel after 250 ms if needed. UDP failures and truncated replies can recover over TCP to the same server. Shared recovery has a nine-second budget; callers retain their own deadlines and canceling one caller does not cancel other waiters. Positive answers are cached for 60 seconds per network snapshot, with up to 1024 cache entries and 1024 pending lookups. Signed private DNS retains its server, signature and cache policy, adding bounded TCP recovery and cancellation isolation. TLS names and certificate checks are unchanged.
 
 Background refresh revokes the active catalog only after an explicit 401 or a signature-verified, decrypted document containing `proxies: []`. It retires old clients, persists an account-bound revocation marker, returns 503 from ordinary/raw providers and sets status `ready` to false. A successful refresh restores service. A 403, network/parse/signature failure, an entirely unsupported catalog or an empty local selection does not establish revocation. Established connections retain their existing lifetime.
 
 Failed `refresh=1` requests still return 503 and retain the previous catalog and disk cache, including a 401 or empty response; a later background refresh may establish revocation. Temporary network failures, timeouts, 5xx and rate limits back off from 5 to 300 seconds exponentially. A longer server `Retry-After` (seconds or HTTP date) takes precedence. Scheduled, manual and provider refreshes share the deadline; forced refresh during cooldown returns 503 without a remote request. Network-generation changes can release local backoff, but never bypass server-directed waits. `serve-map` also observes cooldowns, disables revoked/removed node routes, and restores returning nodes on their existing ports.
+
+Dual-stack queries allow 50 ms for the second family and complete the cache in the background. If dialing fails or stalls for one second, the dialer checks for late answers and can resolve once more to try new addresses. Snell, AnyTLS and outer CDN TLS handshakes can retry once after 300 ms on a reset or unexpected EOF before proxy authentication, within the original deadline.
+
+On macOS and Linux, at least one second of detected sleep advances the network generation even on the same Wi-Fi. The service rechecks egress, prunes old idle connections and credits sleep against server cooldowns. Inspect `transport.network.last_wake_at`, `catalog.refresh_state` and `catalog.retry_after_seconds` in `/status` or `diagnose`.
 
 ### Node field compatibility
 
@@ -200,7 +204,7 @@ allowed; other peers receive HTTP 403. `Forwarded` / `X-Forwarded-For` are not
 trusted. Do not forward this local endpoint to untrusted clients through a
 reverse proxy. To allow remote peers, explicitly set
 `allow-remote-raw-provider=true` and restrict access with a firewall/trusted
-network; this HTTP endpoint provides no additional authentication or encryption.
+network. LAN authentication is optional. HTTP is unencrypted.
 Successful and forbidden responses carry `Cache-Control: no-store`.
 
 ```sh
@@ -226,8 +230,7 @@ system DNS otherwise, preferring IPv4 and then bracket-free IPv6. At most eight
 lookups run concurrently across requests, with a two-second per-lookup deadline.
 Failure/timeout falls back to the host's last successful address, then its
 original hostname, without failing the subscription or dropping the node.
-Last-known-good addresses are memory-only, survive requests/catalog refreshes
-and reset on process restart. The resolver's existing short TTL cache is unchanged.
+Last-known-good addresses live in memory for five minutes within one network generation.
 
 ## Service configuration
 
@@ -262,6 +265,18 @@ the old token. This aligns the existing token-import workflow; email/password
 login is not supported. Service startup and read-only commands never rebind
 tokens automatically. See the [official-client analysis](docs/2026-10-06_reverse-oixcloud-helper-login-report.md).
 
+### Team accounts (experimental)
+
+Run `oixc-proxy teams [--config PATH]` to list seat IDs, names, status, pool and member usage. Missing counters appear as `null`.
+
+Use `token` with `team-member-id=123` to select a seat. The `--team-member-id` override on `serve` and `serve-map` persists across reloads. For a standalone team credential, use only `team-token` and skip `login`. Each seat has a separate `nodes-cache.team-<ID>.yaml` file. Standalone tokens use `nodes-cache.team-token.yaml`. A failed switch preserves the running catalog. Missing or mismatched seat identities reject the response.
+
+Seat listing has been verified. Team catalog requests use the existing client signature. Panels requiring device enrollment and device proof will reject them. Live team node retrieval remains unverified.
+
+### LAN authentication
+
+Set both `lan-auth-username` and `lan-auth-password` in the private config and run `oixc-proxy reload-config`. Remote Surge, Clash, raw and `/status` requests then require HTTP Basic authentication. Loopback and health checks are exempt. Remote raw exports also require `allow-remote-raw-provider=true`. Use a trusted network because HTTP Basic credentials are only Base64 encoded.
+
 ### Configuration format
 
 The format is strict `key=value`. Blank lines and `#` comments are accepted;
@@ -270,7 +285,9 @@ The file must be a regular file with Unix mode `0600` or stricter.
 
 | Key | Required | Default | Meaning |
 | --- | --- | --- | --- |
-| `token` | Yes | — | oixCloud access token |
+| `token` or `team-token` | Yes | — | Personal or standalone team token |
+| `team-member-id` | No | — | Seat ID from 1 through 2147483647 |
+| `lan-auth-username`, `lan-auth-password` | No | — | Paired remote HTTP Basic credentials |
 | `api-base-url` | No | `https://oix-api.dler.io` | Primary control-plane API |
 | `api-fallback-urls` | No | Unset | Comma-separated trusted HTTPS API URLs, at most three |
 | `listen` | No | `127.0.0.1:6172` | Mixed HTTP/SOCKS5 numeric IP and port |
